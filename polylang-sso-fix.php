@@ -1,25 +1,30 @@
 <?php
 /**
  * Plugin Name: Polylang Pro Single-Sign-On Fix
- * Description: Fixes cross-domain preview SSO for Polylang Pro language domains via an SSO bounce mechanism.
- * Version:     2.0.0
+ * Description: Fixes cross-domain preview SSO and adds seamless frontend language-switch SSO for Polylang Pro language domains.
+ * Version:     2.1.0
  * Author:      Milenco Mulder
- * Requires at least: 6.2
+ * Requires at least: 6.5
  * Requires PHP: 8.3
- * Tested up to: 6.9.1
- * 
+ * Tested up to: 6.9.4
+ *
  * What this plugin does
  * ─────────────────────
- * Polylang Pro's built-in SSO only triggers on *language switches*.
- * When a user is logged in on the main domain (.nl) and opens a
- * preview URL on a secondary domain (.com), there is no language
- * switch, so SSO never fires and the preview returns a 404.
+ * Polylang Pro's built-in SSO only triggers on *language switches* via
+ * JavaScript. This plugin adds reliable server-side SSO for two cases:
  *
- * This plugin fixes that with an SSO bounce chain:
- *   .com/preview → .nl/admin-ajax.php?action=polylang_sso_fix_bounce
- *   → creates a Polylang xdata session
- *   → .com/admin-ajax.php?action=pll_xdata_set (logs the user in)
- *   → .com/preview (now authenticated)
+ * 1. PREVIEW SSO
+ *    When a user opens a preview URL on a secondary domain, there is no
+ *    language switch, so Polylang's SSO never fires → 404.
+ *    Fix: bounce through main domain to propagate auth.
+ *    .com/preview → .nl/sso_bounce → .com/pll_xdata_set → .com/preview
+ *
+ * 2. LANGUAGE SWITCH SSO
+ *    When a logged-in user clicks a language switcher link to another
+ *    domain, Polylang's JS-based SSO can be unreliable (caching, CSP,
+ *    cookie issues). This plugin modifies language switcher links for
+ *    logged-in users to route through a server-side SSO bounce.
+ *    Click on .com → .com/sso_bounce → .de/pll_xdata_set → .de/page
  *
  * Debug logging:
  *   define( 'PLL_SSO_FIX_DEBUG', true ) in wp-config.php to enable.
@@ -32,7 +37,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Class Polylang_SSO_Fix
  *
- * Adds cross-domain preview SSO support for Polylang Pro language domains.
+ * Adds cross-domain SSO support for Polylang Pro language domains.
  */
 final class Polylang_SSO_Fix {
 
@@ -53,14 +58,64 @@ final class Polylang_SSO_Fix {
 
 	private function __construct() {
 		// Allow cross-domain redirects in the SSO bounce chain.
-		// wp_safe_redirect() rejects hosts not in this list.
 		add_filter( 'allowed_redirect_hosts', [ $this, 'allow_polylang_redirect_hosts' ] );
 
-		// Detect preview requests on secondary domains and bounce
-		// through the main domain to propagate authentication.
+		// Preview SSO: detect previews on secondary domains.
 		add_action( 'template_redirect', [ $this, 'handle_cross_domain_preview' ], 0 );
+
+		// SSO bounce endpoints (used by both preview and language switch).
 		add_action( 'wp_ajax_polylang_sso_fix_bounce', [ $this, 'sso_bounce' ] );
 		add_action( 'wp_ajax_nopriv_polylang_sso_fix_bounce', [ $this, 'sso_bounce_nopriv' ] );
+
+		// Language switch SSO: modify language switcher links for logged-in users.
+		add_filter( 'pll_the_language_link', [ $this, 'sso_language_link' ], 10, 3 );
+	}
+
+	// ╔════════════════════════════════════════════════════════════════════╗
+	// ║  LANGUAGE SWITCH SSO                                              ║
+	// ╚════════════════════════════════════════════════════════════════════╝
+
+	/**
+	 * Modify language switcher links for logged-in users to route through
+	 * an SSO bounce on the current domain (where the user IS authenticated).
+	 *
+	 * This ensures the user is automatically logged in on the target domain
+	 * without relying on Polylang's JavaScript-based SSO.
+	 *
+	 * @param string|null $url    The translation URL, null if none.
+	 * @param string      $slug   The language code.
+	 * @param string      $locale The language locale.
+	 * @return string|null Modified URL with SSO bounce, or original.
+	 */
+	public function sso_language_link( ?string $url, string $slug, string $locale ): ?string {
+		if ( ! is_user_logged_in() || empty( $url ) ) {
+			return $url;
+		}
+
+		$target_host  = wp_parse_url( $url, PHP_URL_HOST );
+		$current_host = $_SERVER['HTTP_HOST'] ?? '';
+
+		// Only modify cross-domain links.
+		if ( ! $target_host || $target_host === $current_host ) {
+			return $url;
+		}
+
+		// Only add SSO for known Polylang language domains.
+		if ( ! in_array( $target_host, $this->get_language_hosts(), true ) ) {
+			return $url;
+		}
+
+		// Build bounce URL on the current domain (where user IS logged in).
+		// Note: admin_url() may be forced to the main domain by Polylang,
+		// so we extract just the path and combine with the current host.
+		$ajax_path  = wp_parse_url( admin_url( 'admin-ajax.php' ), PHP_URL_PATH );
+		$bounce_url = set_url_scheme( 'https://' . $current_host . $ajax_path );
+
+		return add_query_arg( [
+			'action'      => 'polylang_sso_fix_bounce',
+			'redirect_to' => rawurlencode( $url ),
+			'token'       => $this->create_bounce_token( $url ),
+		], $bounce_url );
 	}
 
 	// ╔════════════════════════════════════════════════════════════════════╗
@@ -127,12 +182,10 @@ final class Polylang_SSO_Fix {
 		$current_url = set_url_scheme( 'http://' . $current_host . $_SERVER['REQUEST_URI'] );
 		$current_url = add_query_arg( '_pll_sso', '1', $current_url );
 
-		$ts = time();
 		$bounce_url = add_query_arg( [
 			'action'      => 'polylang_sso_fix_bounce',
 			'redirect_to' => rawurlencode( $current_url ),
-			'ts'          => $ts,
-			'token'       => $this->create_bounce_token( $current_url, $ts ),
+			'token'       => $this->create_bounce_token( $current_url ),
 		], $bounce_url );
 
 		$this->log( "Preview SSO bounce: {$current_host} → {$main_host}" );
@@ -141,11 +194,15 @@ final class Polylang_SSO_Fix {
 		exit;
 	}
 
+	// ╔════════════════════════════════════════════════════════════════════╗
+	// ║  SSO BOUNCE HANDLERS                                              ║
+	// ╚════════════════════════════════════════════════════════════════════╝
+
 	/**
-	 * SSO bounce handler (logged-in user on main domain).
+	 * SSO bounce handler (logged-in user).
 	 *
-	 * Creates a Polylang-compatible xdata session and redirects to the
-	 * target domain's pll_xdata_set endpoint, which sets auth cookies.
+	 * Creates a Polylang-compatible xdata session via PLL_Xdata_Session_Manager
+	 * and redirects to pll_xdata_set on the target domain, which sets auth cookies.
 	 */
 	public function sso_bounce(): void {
 		$redirect_to = isset( $_GET['redirect_to'] )
@@ -166,21 +223,27 @@ final class Polylang_SSO_Fix {
 			wp_die( 'Invalid redirect target.', 'SSO Error', [ 'response' => 403 ] );
 		}
 
-		// Build session data compatible with Polylang's pll_xdata_set.
+		// Build session data matching Polylang's own format.
+		// Note: user_id is NOT included — the session manager stores it
+		// via user_meta ownership, and xdata_set derives it on retrieval.
 		$data = apply_filters( 'pll_get_xdata', [] );
-		$data['user_id']  = get_current_user_id();
 		$data['token']    = wp_get_session_token();
 		$data['redirect'] = $redirect_to;
 		$data['time']     = time();
 
 		$key = wp_hash( wp_json_encode( $data ) );
 
-		// Store in wp_options (NOT user_meta!) so pll_xdata_set can
-		// retrieve it on the target domain where user is not yet logged in.
-		update_option( 'pll_xdata_' . $key, $data, false );
+		// Use Polylang's session manager for full compatibility.
+		/** @var string $session_manager_class */
+		$session_manager_class = apply_filters( 'pll_xdata_session_manager', 'PLL_Xdata_Session_Manager' );
 
-		// Clean up stale sessions older than 5 minutes.
-		$this->cleanup_stale_xdata();
+		if ( class_exists( $session_manager_class ) ) {
+			$session_manager = new $session_manager_class();
+			$session_manager->set( $key, $data );
+		} else {
+			// Fallback if Polylang's session manager class is not available.
+			update_option( 'pll_xdata_' . $key, $data, false );
+		}
 
 		// Build the target domain's pll_xdata_set URL.
 		$ajax_path  = wp_parse_url( admin_url( 'admin-ajax.php' ), PHP_URL_PATH );
@@ -190,14 +253,14 @@ final class Polylang_SSO_Fix {
 			'key'    => $key,
 		], $target_url );
 
-		$this->log( "SSO bounce: user {$data['user_id']} → {$target_host}, key={$key}" );
+		$this->log( "SSO bounce: user " . get_current_user_id() . " → {$target_host}, key={$key}" );
 
 		wp_safe_redirect( $target_url );
 		exit;
 	}
 
 	/**
-	 * SSO bounce handler for users not logged in on the main domain.
+	 * SSO bounce handler for users not logged in.
 	 *
 	 * Redirects to the login page. After login, the redirect chain
 	 * will bring the user back to the preview → bounce → SSO.
@@ -259,7 +322,7 @@ final class Polylang_SSO_Fix {
 	/**
 	 * Get the URL of the main (default language) domain.
 	 *
-	 * @return string|null The main domain URL (e.g. 'https://www.futureliferesearch.nl'), or null.
+	 * @return string|null The main domain URL, or null.
 	 */
 	private function get_main_domain(): ?string {
 		$default_lang = null;
@@ -284,72 +347,60 @@ final class Polylang_SSO_Fix {
 	}
 
 	/**
-	 * Create an HMAC token for the SSO bounce URL.
+	 * Get the time-dependent variable for nonce-style token creation.
+	 *
+	 * Uses a 12-hour half-life (24h total window), matching Polylang's
+	 * own nonce mechanism. This gives tokens a generous validity window,
+	 * avoiding issues with pages left open before clicking language links.
+	 *
+	 * @return float
+	 */
+	private function nonce_tick(): float {
+		return ceil( time() / ( DAY_IN_SECONDS / 2 ) );
+	}
+
+	/**
+	 * Create a nonce-style HMAC token for the SSO bounce URL.
 	 *
 	 * Uses wp_hash() which relies on WordPress salts from wp-config.php.
 	 * Both domains share the same database and therefore the same salts,
 	 * so the token can be created on .com and verified on .nl.
 	 *
 	 * @param string $url The redirect URL to sign.
-	 * @param int    $ts  Timestamp for TTL verification.
-	 * @return string The HMAC token.
+	 * @return string The HMAC token (10 chars).
 	 */
-	private function create_bounce_token( string $url, int $ts ): string {
-		return wp_hash( 'polylang_sso_fix|' . $url . '|' . $ts );
+	private function create_bounce_token( string $url ): string {
+		$i = $this->nonce_tick();
+		return substr( wp_hash( 'polylang_sso_fix|' . $url . '|' . $i, 'nonce' ), -12, 10 );
 	}
 
 	/**
 	 * Verify the HMAC token from a bounce request.
 	 *
-	 * Checks that the token matches the redirect URL and that the
-	 * timestamp is no older than 5 minutes.
+	 * Accepts the current and previous nonce time periods, giving a
+	 * 12-24 hour validity window (same as WordPress nonces).
 	 *
 	 * @param string $redirect_to The redirect URL from the request.
 	 * @return bool Whether the token is valid.
 	 */
 	private function verify_bounce_token( string $redirect_to ): bool {
 		$token = $_GET['token'] ?? '';
-		$ts    = (int) ( $_GET['ts'] ?? 0 );
 
-		if ( ! $token || ! $ts ) {
+		if ( empty( $token ) ) {
 			return false;
 		}
 
-		// Reject tokens older than 5 minutes.
-		if ( abs( time() - $ts ) > 5 * MINUTE_IN_SECONDS ) {
-			return false;
+		$i = $this->nonce_tick();
+
+		// Check current time period.
+		$expected = substr( wp_hash( 'polylang_sso_fix|' . $redirect_to . '|' . $i, 'nonce' ), -12, 10 );
+		if ( hash_equals( $expected, $token ) ) {
+			return true;
 		}
 
-		$expected = $this->create_bounce_token( $redirect_to, $ts );
-
+		// Check previous time period.
+		$expected = substr( wp_hash( 'polylang_sso_fix|' . $redirect_to . '|' . ( $i - 1 ), 'nonce' ), -12, 10 );
 		return hash_equals( $expected, $token );
-	}
-
-	/**
-	 * Remove stale pll_xdata_ options older than 5 minutes.
-	 *
-	 * These are created during SSO bounces and should be consumed
-	 * immediately by pll_xdata_set. If they linger, they're orphaned.
-	 */
-	private function cleanup_stale_xdata(): void {
-		global $wpdb;
-
-		$rows = $wpdb->get_results(
-			"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE 'pll_xdata_%' LIMIT 50"
-		);
-
-		if ( ! $rows ) {
-			return;
-		}
-
-		$ttl = 5 * MINUTE_IN_SECONDS;
-
-		foreach ( $rows as $row ) {
-			$data = maybe_unserialize( $row->option_value );
-			if ( is_array( $data ) && isset( $data['time'] ) && ( time() - $data['time'] ) > $ttl ) {
-				delete_option( $row->option_name );
-			}
-		}
 	}
 
 	/**
