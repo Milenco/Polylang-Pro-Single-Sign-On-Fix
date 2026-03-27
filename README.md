@@ -1,10 +1,10 @@
 # Polylang Pro Single-Sign-On Fix
 
-Fixes cross-domain **preview SSO** for [Polylang Pro](https://polylang.pro/) when using separate language domains (`force_lang=3`).
+Fixes cross-domain **preview SSO** and  **language switcher** for [Polylang Pro](https://polylang.pro/) when using separate language domains (`force_lang=3`).
 
 ## The Problem
 
-Polylang Pro's built-in SSO only triggers on **language switches**. When a user is logged in on the main domain (e.g. `example.nl`) and opens a preview URL on a secondary domain (e.g. `example.com`), there is no language switch — SSO never fires — and the preview returns a **404**.
+Polylang Pro's built-in SSO doesn't always work properly. 
 
 This is because Polylang's `pll_xdata_check` compares the `pll_language` cookie against the current domain's language. If there's no mismatch, it returns an empty response and the SSO chain (`pll_xdata_check` → `pll_xdata_get` → `pll_xdata_set`) never executes.
 
